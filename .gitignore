@@ -1,0 +1,6 @@
+/target/
+
+/dist/
+/backups/
+/*.md
+!/README.md
