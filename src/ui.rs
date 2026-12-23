@@ -33,9 +33,89 @@ pub unsafe fn startup(on: bool) -> bool {
     RegCloseKey(h);
     status == 0 || (!on && status == 2)
 }
-pub unsafe fn menu(w: HWND, c: &Config, paused: bool) -> usize {
+pub unsafe fn menu(w: HWND, c: &Config, paused: bool, s: &scene::Scene) -> usize {
     let m = CreatePopupMenu();
     let food = CreatePopupMenu();
+    let holiday = CreatePopupMenu();
+    let games = CreatePopupMenu();
+    let opts = CreatePopupMenu();
+    let words = CreatePopupMenu();
+    let add = |menu, id, title: &str, on: bool, enabled: bool| {
+        AppendMenuW(
+            menu,
+            if enabled {
+                if on {
+                    MF_CHECKED
+                } else {
+                    0
+                }
+            } else {
+                MF_GRAYED
+            },
+            id,
+            wide(title).as_ptr(),
+        );
+    };
+    for (k, title) in [
+        (100, "装饰圣诞树"),
+        (101, "摇铃叫雪橇"),
+        (102, "扫雪"),
+        (103, "推雪球"),
+        if s.man.is_some() {
+            (105, "看雪人")
+        } else {
+            (104, "堆雪人")
+        },
+    ] {
+        let reason = s.reason(k, c);
+        let label = if reason.is_empty() {
+            title.to_string()
+        } else {
+            format!("{title} · {reason}")
+        };
+        add(
+            if k < 102 { holiday } else { games },
+            k,
+            &label,
+            false,
+            reason.is_empty(),
+        )
+    }
+    add(holiday, 106, "显示圣诞树", c.tree, true);
+    add(holiday, 107, "把树移到精灵旁", false, true);
+    add(holiday, 108, "驯鹿送礼", c.sleigh, true);
+    add(
+        holiday,
+        109,
+        if s.preview.is_some() {
+            "取消预览"
+        } else {
+            "预览圣诞夜 · 15 秒"
+        },
+        false,
+        true,
+    );
+    add(games, 110, "自动玩雪", c.play, true);
+    add(games, 111, "一键清雪", false, true);
+    for (i, title) in ["关闭积雪", "任务栏上沿积雪"].iter().enumerate() {
+        add(opts, 112 + i, title, c.accumulation == i as i32, true)
+    }
+    AppendMenuW(opts, MF_SEPARATOR, 0, null());
+    for (i, n) in [15, 30, 60, 120].into_iter().enumerate() {
+        add(
+            opts,
+            117 + i,
+            &format!("{n} 分钟积成厚雪"),
+            c.minutes == n,
+            true,
+        )
+    }
+    for (i, title) in ["关闭", "正常 · 3–6 分钟", "低频 · 10–15 分钟"]
+        .iter()
+        .enumerate()
+    {
+        add(words, 121 + i, title, c.wishes == i as i32, true)
+    }
     for (i, s) in ["圣诞糖果", "姜饼人", "热可可"].iter().enumerate() {
         AppendMenuW(food, 0, 30 + i, wide(s).as_ptr());
     }
@@ -45,6 +125,10 @@ pub unsafe fn menu(w: HWND, c: &Config, paused: bool) -> usize {
         (2, "圣诞舞蹈"),
         (3, "拆礼物"),
         (4, "睡觉 / 唤醒"),
+        (holiday as usize, "圣诞场景"),
+        (games as usize, "玩雪"),
+        (opts as usize, "积雪设置"),
+        (words as usize, "头顶祝福"),
         (0, ""),
         (
             5,
@@ -71,7 +155,10 @@ pub unsafe fn menu(w: HWND, c: &Config, paused: bool) -> usize {
     ] {
         let flags = if id == 0 {
             MF_SEPARATOR
-        } else if id == food as usize {
+        } else if [food, holiday, games, opts, words]
+            .iter()
+            .any(|&sub| id == sub as usize)
+        {
             MF_POPUP
         } else if (id == 7 && c.snow) || (id == 8 && c.pass) {
             MF_CHECKED
@@ -206,6 +293,16 @@ pub unsafe fn settings(w: HWND, c: &Config) {
         118,
         37,
         BS_DEFPUSHBUTTON as u32,
+    );
+    add(
+        "BUTTON",
+        "圣诞场景、积雪与头顶祝福…",
+        124,
+        22,
+        542,
+        390,
+        32,
+        0,
     );
     sync(w, c)
 }

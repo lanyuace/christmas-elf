@@ -1,14 +1,17 @@
 #![windows_subsystem = "windows"]
-mod config;
-mod surface;
-mod weather;
 mod bubble;
-mod props;
-mod scene;
+mod config;
+mod desktop;
 mod pet;
+mod props;
 mod render;
+mod scene;
+#[cfg(test)]
+mod soak;
 mod sprites;
+mod surface;
 mod ui;
+mod weather;
 use config::Config;
 use pet::{Action::*, Pet};
 use render::*;
@@ -26,7 +29,15 @@ use windows_sys::Win32::{
 };
 const TRAY: u32 = WM_APP + 1;
 const CMD: u32 = WM_APP + 2;
+#[cfg(not(test))]
 const CLASS: &str = "ChristmasDesktopPet.v1";
+#[cfg(test)]
+const CLASS: &str = "ChristmasDesktopPet.IntegrationTests";
+#[link(name = "wtsapi32")]
+extern "system" {
+    fn WTSRegisterSessionNotification(w: HWND, flags: u32) -> i32;
+    fn WTSUnRegisterSessionNotification(w: HWND) -> i32;
+}
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
@@ -60,6 +71,10 @@ unsafe fn fullscreen(r: RECT) -> bool {
 }
 unsafe extern "system" fn proc(w: HWND, m: u32, k: usize, l: isize) -> isize {
     match m {
+        WM_WTSSESSION_CHANGE if k == 7 || k == 8 => {
+            PostMessageW(w, CMD, if k == 7 { 125 } else { 126 }, 0);
+            0
+        }
         WM_COMMAND | WM_HSCROLL | WM_CLOSE => {
             PostMessageW(
                 w,
@@ -155,7 +170,7 @@ unsafe fn run() {
         CW_USEDEFAULT,
         CW_USEDEFAULT,
         448,
-        590,
+        630,
         null_mut(),
         null_mut(),
         wc.hInstance,
@@ -190,7 +205,22 @@ unsafe fn run() {
         }
     }
     let mut pet = Pet::new();
-    let mut snow = Snow(vec![]);
+    let mut snow = weather::Weather::default();
+    let mut world = scene::Scene::default();
+    let mut props = props::Props::new(&art.tiles);
+    let mut label = bubble::Label::default();
+    let mut clicked: Option<Instant> = None;
+    let mut stroked: Option<Instant> = None;
+    let mut hover = 0f32;
+    let mut hover_cd = 0f32;
+    let mut gesture = 12f32;
+    let mut demo_state = None;
+    let mut last_scene = 0;
+    let mut displayed = [0, 0];
+    let mut screen = [0; 4];
+    let mut locked = false;
+    let mut last_menu = false;
+    let mut dirty = true;
     let r = monitor(0, 0).rcWork;
     let mut pos = c.pos.unwrap_or([r.right - 224, r.bottom - 254]);
     let mut n = if c.pos.is_some() {
@@ -205,11 +235,14 @@ unsafe fn run() {
     let mut last = Instant::now();
     let mut check = last;
     let mut flake_dt = 0.;
+    let mut weather_clock = 0.;
+    let mut was_desktop = false;
     let mut previous = None;
     let mut sound = Vec::<u8>::new();
     let mut frames = 0u64;
     let mut msg: MSG = zeroed();
-    SetTimer(w, 1, 33, None);
+    SetTimer(w, 1, 16, None);
+    WTSRegisterSessionNotification(w, 0);
     while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
         let (m, k, l) = (msg.message, msg.wParam, msg.lParam);
         let mut cmd = 0;
@@ -248,7 +281,7 @@ unsafe fn run() {
                             cmd = 27
                         }
                         7 => {
-                            assert_eq!(n, 200);
+                            assert!(n >= 200);
                             cmd = 26;
                             pet.interact(Walk);
                             pet.dir = -1
@@ -266,7 +299,7 @@ unsafe fn run() {
                             cmd = 5
                         }
                         19 => {
-                            assert!(!shown && snow.0.is_empty());
+                            assert!(!shown && snow.empty());
                             cmd = 5
                         }
                         22 => {
@@ -274,34 +307,145 @@ unsafe fn run() {
                             cmd = 7
                         }
                         24 => {
-                            assert!(snow.0.is_empty());
-                            cmd = 11
+                            assert!(snow.empty());
+                            cmd = 109
                         }
+                        28 => {
+                            assert!(world.preview.is_some());
+                            cmd = 109
+                        }
+                        30 => {
+                            assert!(world.preview.is_none());
+                            cmd = 100
+                        }
+                        32 => {
+                            assert_eq!(world.job, 100);
+                            cmd = 111
+                        }
+                        34 => {
+                            PostMessageW(w, WM_LBUTTONDOWN, 1, 0);
+                            PostMessageW(w, WM_LBUTTONUP, 0, 0);
+                            PostMessageW(w, WM_LBUTTONDBLCLK, 1, 0);
+                        }
+                        36 => {
+                            assert_eq!(pet.act, Gift);
+                            assert_eq!(c.count, 2);
+                            cmd = 6
+                        }
+                        38 => {
+                            assert!(paused);
+                            cmd = 109
+                        }
+                        41 => cmd = 109,
+                        43 => {
+                            assert!(paused);
+                            cmd = 100
+                        }
+                        45 => cmd = 11,
                         _ => (),
                     }
                 }
                 let now = Instant::now();
-                let dt = (now - last).as_secs_f32().min(0.2);
+                let delta = (now - last).as_secs_f32();
+                let dt = if last_menu || !shown || delta > 2. {
+                    0.
+                } else {
+                    delta
+                };
+                last_menu = false;
                 last = now;
-                let area = monitor(pos[0].saturating_add(n / 2), pos[1].saturating_add(n));
+                let cx = pos[0].saturating_add(n / 2);
+                let cy = pos[1].saturating_add(n);
+                let mut area = monitor(cx, cy);
+                let mut dpi = 96;
+                let mut dy = 96;
+                GetDpiForMonitor(
+                    MonitorFromPoint(POINT { x: cx, y: cy }, MONITOR_DEFAULTTONEAREST),
+                    MDT_EFFECTIVE_DPI,
+                    &mut dpi,
+                    &mut dy,
+                );
+                let scale = dpi.max(96) as f32 / 96.;
+                if area.rcWork.bottom == area.rcMonitor.bottom {
+                    let mut data: APPBARDATA = zeroed();
+                    data.cbSize = size_of::<APPBARDATA>() as u32;
+                    if SHAppBarMessage(ABM_GETSTATE, &mut data) & 1 != 0 {
+                        area.rcWork.bottom -= (4. * scale) as i32
+                    }
+                }
+                let work = area.rcWork;
+                let bounds = [work.left, work.top, work.right, work.bottom];
+                if bounds != screen {
+                    screen = bounds;
+                    dirty = true;
+                    snow.hide();
+                    world.work_area_changed(&mut pet);
+                    if let Some(old) = demo_state.take() {
+                        paused = old;
+                    }
+                }
                 if frames == 1 || check.elapsed().as_millis() > 700 {
                     hidden = !test && c.auto_hide && fullscreen(area.rcMonitor);
                     check = now
                 }
-                let visible = c.visible && !hidden || pet.act == Bye;
+                let visible =
+                    (c.visible || world.preview.is_some()) && !hidden && !locked || pet.act == Bye;
                 if visible != shown || frames == 1 {
-                    SetTimer(w, 1, if visible { 33 } else { 350 }, None);
+                    SetTimer(w, 1, if visible { 16 } else { 350 }, None);
                 }
                 if !visible {
                     if shown {
                         ShowWindow(w, SW_HIDE);
                         shown = false;
                         previous = None;
-                        snow.tick(0, area.rcWork, 0., &art)
+                        snow.hide();
+                        label.hide();
+                        world.bubble.dismiss();
+                        clicked = None;
+                        dirty = true;
                     }
                 } else {
+                    if clicked.is_some_and(|i| {
+                        test || i.elapsed().as_millis() >= GetDoubleClickTime() as u128
+                    }) {
+                        clicked = None;
+                        action = Some(Jump);
+                    }
+                    let desktop = test || desktop::foreground(w) || world.preview.is_some();
+                    if desktop != was_desktop {
+                        dirty = true;
+                        was_desktop = desktop
+                    }
                     if (!paused && press.is_none()) || pet.act == Bye {
-                        pet.step(dt, c.speed as f32 / 100.);
+                        if world.job == 0 {
+                            pet.step(dt, c.speed as f32 / 100.);
+                        }
+                        hover_cd -= dt;
+                        gesture -= dt;
+                        if pet.act == Idle && !c.pass && WindowFromPoint(cursor()) == w {
+                            hover += dt;
+                            if hover >= 1.2 && hover_cd <= 0. {
+                                pet.start(Track(cursor().x < pos[0] + n * 6 / 10));
+                                hover_cd = 20.;
+                                hover = 0.
+                            }
+                        } else {
+                            hover = 0.;
+                            if matches!(pet.act, Track(_)) {
+                                if WindowFromPoint(cursor()) == w {
+                                    pet.act = Track(cursor().x < pos[0] + n * 6 / 10)
+                                } else {
+                                    pet.start(Look(1))
+                                }
+                            }
+                        }
+                        if pet.act == Idle && gesture <= 0. {
+                            let near = world
+                                .tree
+                                .is_some_and(|x| (x - world.center[0]).abs() < 190.);
+                            pet.gesture(c.snow, desktop && near);
+                            gesture = fastrand::i32(18..=38) as f32
+                        }
                         if pet.act == Bye && pet.t > 0.75 {
                             break;
                         }
@@ -309,7 +453,7 @@ unsafe fn run() {
                         pet.dx -= delta as f32;
                         pos[0] = pos[0].saturating_add(delta);
                     }
-                    let size = c.scale * 160 / 100;
+                    let size = (c.scale as f32 * 1.6 * scale).round() as i32;
                     if size != n {
                         pos[0] = pos[0].saturating_add((n - size) * 6 / 10);
                         pos[1] = pos[1].saturating_add((n - size) * 15 / 10);
@@ -318,6 +462,7 @@ unsafe fn run() {
                     let old = pos;
                     clamp(&mut pos, area.rcWork, n);
                     if old[0] != pos[0] {
+                        pet.turn = 0.16;
                         pet.dir = if pos[0] == area.rcWork.left { 1 } else { -1 }
                     }
                     let opacity = (c.opacity * 255 / 100) as u8;
@@ -326,9 +471,56 @@ unsafe fn run() {
                     } else {
                         opacity
                     };
-                    let key = (pos, n, pet.frame(), alpha);
+                    let home = [
+                        (pos[0] - work.left + n * 6 / 10) as f32 / scale,
+                        (pos[1] - work.top + n * 15 / 10) as f32 / scale,
+                    ];
+                    world.layout(
+                        &c,
+                        (work.right - work.left) as f32 / scale,
+                        (work.bottom - work.top) as f32 / scale,
+                        c.scale as f32 / 100.,
+                        home,
+                    );
+                    if !paused && press.is_none() && pet.act != Bye {
+                        world.advance(&c, &mut pet, home, dt, desktop)
+                    }
+                    if world.preview.is_none() {
+                        if let Some(old) = demo_state.take() {
+                            paused = old;
+                            dirty = true
+                        }
+                    }
+                    if last_scene != world.job {
+                        if last_scene != 0 {
+                            PlaySoundW(null(), null_mut(), 0);
+                        }
+                        if world.job == scene::RIDE && c.sound && !test {
+                            PlaySoundW(null(), null_mut(), 0);
+                            sound = ui::bell(c.volume, true);
+                            PlaySoundW(
+                                sound.as_ptr().cast(),
+                                null_mut(),
+                                SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
+                            );
+                        }
+                        last_scene = world.job;
+                    }
+                    if paused || press.is_some() || pet.act == Bye {
+                        world.bubble.dismiss()
+                    }
+                    displayed = if world.job != 0 {
+                        [
+                            work.left + (world.center[0] * scale).round() as i32 - n * 6 / 10,
+                            work.top + (world.center[1] * scale).round() as i32 - n * 15 / 10,
+                        ]
+                    } else {
+                        pos
+                    };
+                    clamp(&mut displayed, work, n);
+                    let key = (displayed, n, pet.frame(), alpha);
                     if previous != Some(key) {
-                        if !paint(w, pos[0], pos[1], &art.frame(&pet, n), alpha) {
+                        if !paint(w, displayed[0], displayed[1], &art.frame(&pet, n), alpha) {
                             if test {
                                 panic!("layer")
                             }
@@ -341,23 +533,55 @@ unsafe fn run() {
                         ShowWindow(w, SW_SHOWNOACTIVATE);
                         shown = true
                     }
-                    flake_dt += dt;
-                    if flake_dt >= 0.06 || !c.snow {
-                        if !paused || !c.snow {
-                            snow.tick(
-                                if c.snow { c.density as usize } else { 0 },
-                                area.rcWork,
+                    let (pose, lift, flip, _) = pet.frame();
+                    label.draw(
+                        &world.bubble,
+                        work,
+                        displayed[0] + n * 6 / 10,
+                        displayed[1] + n * 15 / 10 - art.height(pose, flip) - lift * n / 160,
+                        scale,
+                    );
+                    if !paused {
+                        flake_dt += dt;
+                        weather_clock += dt
+                    }
+                    let interval = if snow.slow { 0.05 } else { 1. / 30. };
+                    if dirty || weather_clock >= interval {
+                        let mut surfaces = world.snow.clone();
+                        let count = if c.snow || world.preview.is_some() {
+                            c.density
+                        } else {
+                            0
+                        };
+                        if count == 0 && !desktop && world.gift <= 0. && world.job != scene::RIDE {
+                            snow.hide()
+                        } else {
+                            snow.draw(
+                                (work, scale),
                                 flake_dt,
-                                &art,
-                            )
+                                count,
+                                &mut surfaces,
+                                desktop,
+                                |canvas| {
+                                    world.draw(canvas, &mut props, desktop);
+                                    world.effects(canvas, &mut props, &pet);
+                                },
+                            );
                         }
+                        world.snow = surfaces;
+                        weather_clock = if dirty {
+                            0.
+                        } else {
+                            (weather_clock - interval).min(interval)
+                        };
                         flake_dt = 0.;
+                        dirty = false;
                     }
                 }
             }
             WM_LBUTTONDOWN if msg.hwnd == w => {
                 SetCapture(w);
-                press = Some((cursor(), pos, false))
+                press = Some((cursor(), displayed, false))
             }
             WM_MOUSEMOVE if press.is_some() => {
                 let (start, base, rub) = press.as_mut().unwrap();
@@ -365,11 +589,18 @@ unsafe fn run() {
                 let dx = p.x - start.x;
                 let dy = p.y - start.y;
                 let dist = dx.abs().max(dy.abs());
-                if dist > 14 || pet.act == Drag {
+                if dist > (14 * GetDpiForWindow(w).max(96) / 96) as i32 || pet.act == Drag {
+                    world.restore(&mut pet);
+                    demo_state = None;
+                    world.stop(&mut pet);
+                    clicked = None;
+                    paused = false;
                     pet.interact(Drag);
                     pos = [base[0] + dx, base[1] + dy];
                     clamp(&mut pos, monitor(p.x, p.y).rcWork, n)
                 } else if dist >= 3 {
+                    world.restore(&mut pet);
+                    world.stop(&mut pet);
                     *rub = true;
                     pet.interact(Happy)
                 }
@@ -378,25 +609,33 @@ unsafe fn run() {
                 ReleaseCapture();
                 let (_, _, rub) = press.take().unwrap();
                 if pet.act == Drag {
-                    pet.interact(Idle);
+                    pet.interact(Land);
                     c.pos = Some(pos);
                     if !test {
                         let _ = c.save();
                     }
                 } else {
-                    action = Some(if pet.act == Sleep {
-                        Wake
+                    if pet.act == Sleep {
+                        action = Some(Wake)
                     } else if rub {
-                        Happy
+                        action = Some(if stroked.is_some_and(|t| t.elapsed().as_secs_f32() < 2.) {
+                            Hug
+                        } else {
+                            Happy
+                        });
+                        stroked = Some(Instant::now())
                     } else {
-                        Jump
-                    })
+                        clicked = Some(Instant::now())
+                    }
                 }
             }
-            WM_LBUTTONDBLCLK if msg.hwnd == w => action = Some(Gift),
-            WM_RBUTTONUP if msg.hwnd == w => cmd = ui::menu(w, &c, paused),
+            WM_LBUTTONDBLCLK if msg.hwnd == w => {
+                clicked = None;
+                action = Some(Gift)
+            }
+            WM_RBUTTONUP if msg.hwnd == w => cmd = 124,
             TRAY => match l as u32 {
-                WM_RBUTTONUP => cmd = ui::menu(w, &c, paused),
+                WM_RBUTTONUP => cmd = 124,
                 WM_LBUTTONUP => cmd = 5,
                 _ => (),
             },
@@ -427,6 +666,20 @@ unsafe fn run() {
             }
         }
 
+        if cmd == 124 {
+            world.bubble.dismiss();
+            label.hide();
+            last_menu = true;
+            cmd = ui::menu(w, &c, paused, &world)
+        }
+        if cmd != 0 {
+            dirty = true;
+            clicked = None
+        }
+        if world.preview.is_some() && matches!(cmd,1..=5|7|11|20..=21|30..=32|100..=108|110..=120) {
+            world.restore(&mut pet);
+            paused = demo_state.take().unwrap_or(false);
+        }
         if press.is_some() && (GetCapture() != w || cmd != 0) {
             press = None;
             ReleaseCapture();
@@ -436,14 +689,57 @@ unsafe fn run() {
             continue;
         }
         match cmd {
+            100..=105 => {
+                world.restore(&mut pet);
+                paused = false;
+                c.visible = true;
+                world.start(cmd, &mut pet, &c, true)
+            }
+            106 => c.tree = !c.tree,
+            107 => {
+                world.tree = None;
+                c.tree = true
+            }
+            108 => c.sleigh = !c.sleigh,
+            109 => {
+                if world.preview.is_some() {
+                    paused = demo_state.take().unwrap_or(false)
+                } else {
+                    demo_state = Some(paused);
+                    paused = false
+                }
+                world.demo(&mut pet, &c);
+                SetTimer(w, 1, 16, None);
+            }
+            110 => c.play = !c.play,
+            111 => world.clear(&mut pet),
+            112..=113 => {
+                c.accumulation = (cmd - 112) as i32;
+                if cmd == 112 {
+                    world.clear(&mut pet)
+                }
+            }
+            117..=120 => c.minutes = [15, 30, 60, 120][cmd - 117],
+            121..=123 => {
+                c.wishes = (cmd - 121) as i32;
+                world.bubble.dismiss()
+            }
+            125 => locked = true,
+            126 => locked = false,
             1 => action = Some(Happy),
             2 => action = Some(Dance),
             3 => action = Some(Gift),
-            4 => action = Some(if pet.act == Sleep { Wake } else { Sleep }),
+            4 => {
+                action = Some(if matches!(pet.act, Sleep | Doze) {
+                    Wake
+                } else {
+                    Doze
+                })
+            }
             30..=32 => action = Some(Feed([29, 31, 36][cmd - 30])),
             5 | 20 => {
                 c.visible = !c.visible;
-                SetTimer(w, 1, 33, None);
+                SetTimer(w, 1, 16, None);
             }
             6 => paused = !paused,
             7 | 21 => c.snow = !c.snow,
@@ -462,14 +758,19 @@ unsafe fn run() {
                 SetForegroundWindow(panel);
             }
             10 => note(concat!(
-                "圣诞精灵  1.0.1\n单击跳跃，轻抚送心，大幅拖动可搬家。\n",
+                "圣诞精灵  ",
+                env!("CARGO_PKG_VERSION"),
+                "\n单击跳跃，轻抚送心，大幅拖动可搬家。\n",
                 "双击拆礼物，右键投喂或打开设置。\n托盘单击可显示或隐藏精灵。"
             )),
             11 => {
+                world.restore(&mut pet);
+                world.stop(&mut pet);
                 if !shown {
                     break;
                 }
                 pet.interact(Bye);
+                clicked = None;
             }
             22 => {
                 c.sound = !c.sound;
@@ -495,6 +796,9 @@ unsafe fn run() {
             _ => (),
         }
         if let Some(a) = action {
+            demo_state = None;
+            last_scene = 0;
+            world.interaction(a, &mut pet, &c);
             paused = false;
             c.visible = true;
             pet.interact(a);
@@ -509,7 +813,7 @@ unsafe fn run() {
                     SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
                 );
             }
-            if a == Gift {
+            if a == Gift && c.wishes == 0 {
                 let mut b = tray;
                 b.uFlags = NIF_INFO;
                 let title = wide("精灵的圣诞礼物");
@@ -547,7 +851,8 @@ unsafe fn run() {
     for id in 1..=3 {
         UnregisterHotKey(w, id);
     }
-    snow.tick(0, r, 0., &art);
+    snow.hide();
+    WTSUnRegisterSessionNotification(w);
     Shell_NotifyIconW(NIM_DELETE, &tray);
     DestroyWindow(panel);
     DestroyWindow(w);
@@ -570,4 +875,36 @@ fn bounds() {
         160,
     );
     assert_eq!(p, [-1920, 840])
+}
+#[test]
+fn scaled_work_areas() {
+    for dpi in [96, 144, 192] {
+        let n = 160 * dpi / 96;
+        for [left, top, right, bottom] in [
+            [-1920, 0, 0, 1040],
+            [0, 40, 1920, 1080],
+            [40, 0, 1920, 1080],
+            [0, 0, 1880, 1080],
+            [1920, -360, 4480, 1080 - 4 * dpi / 96],
+        ] {
+            let work = RECT {
+                left,
+                top,
+                right,
+                bottom,
+            };
+            for mut point in [[left - 500, top - 600], [right + 500, bottom + 500]] {
+                clamp(&mut point, work, n);
+                assert!(point[0] >= left && point[0] + n * 12 / 10 <= right);
+                assert!(point[1] >= top && point[1] + n * 15 / 10 <= bottom);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn test_output(file: &str) -> std::path::PathBuf {
+    let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+    std::fs::create_dir_all(&out).expect("create test output directory");
+    out.join(file)
 }

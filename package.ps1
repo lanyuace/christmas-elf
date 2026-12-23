@@ -3,10 +3,13 @@ $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 cargo build --locked --release
 if ($LASTEXITCODE) { throw 'cargo build failed' }
-New-Item -ItemType Directory -Force dist | Out-Null
-Copy-Item target/release/christmas-elf.exe dist/ChristmasElf.exe
-$exe = Get-Item dist/ChristmasElf.exe
-$msi = "$PSScriptRoot\dist\ChristmasElf-1.0.1.msi"
+$version = (Get-Item target/release/christmas-elf.exe).VersionInfo.ProductVersion
+if ($version -ne '1.0.2') { throw "Unexpected product version $version" }
+$output = Join-Path $PSScriptRoot "dist\$version"
+New-Item -ItemType Directory -Force $output | Out-Null
+Copy-Item target/release/christmas-elf.exe -Destination "$output\ChristmasElf.exe"
+$exe = Get-Item "$output\ChristmasElf.exe"
+$msi = "$output\ChristmasElf-$version.msi"
 $cab = "$PSScriptRoot\target\elf.cab"
 makecab /D CompressionType=MSZIP $exe.FullName $cab | Out-Null
 if ($LASTEXITCODE) { throw 'makecab failed' }
@@ -36,10 +39,13 @@ $summary.Property(14)=500
 $summary.Property(15)=10
 $summary.Persist()
 Add-MsiTable Property 'Property CHAR(72) NOT NULL,Value CHAR(0) NOT NULL' @(
-"'ProductCode','{3AC825DD-BBFA-4A4D-950D-B4D79A8697B8}'",
+"'ProductCode','{1F13C230-4980-4182-91CC-6CDB076530F9}'",
 "'UpgradeCode','{F05AF3AF-8553-40C1-944E-0571D826B310}'",
-"'ProductName','Christmas Elf'","'ProductVersion','1.0.1'","'ProductLanguage','1033'",
+"'ProductName','Christmas Elf 1.0.2'","'ProductVersion','1.0.2'","'ProductLanguage','1033'",
+"'SecureCustomProperties','PREVIOUS_ELF'",
 "'Manufacturer','Christmas Desktop Pet'","'INSTALLLEVEL','1'")
+Invoke-MsiSql 'CREATE TABLE `Upgrade` (`UpgradeCode` CHAR(38) NOT NULL,`VersionMin` CHAR(20),`VersionMax` CHAR(20),`Language` CHAR(255),`Attributes` LONG NOT NULL,`Remove` CHAR(255),`ActionProperty` CHAR(72) NOT NULL PRIMARY KEY `UpgradeCode`,`VersionMin`,`VersionMax`,`Language`,`Attributes`)'
+Invoke-MsiSql "INSERT INTO ``Upgrade`` (``UpgradeCode``,``VersionMin``,``VersionMax``,``Language``,``Attributes``,``Remove``,``ActionProperty``) VALUES ('{F05AF3AF-8553-40C1-944E-0571D826B310}','1.0.0','1.0.2','1033',768,NULL,'PREVIOUS_ELF')"
 Add-MsiTable Directory 'Directory CHAR(72) NOT NULL,Directory_Parent CHAR(72),DefaultDir CHAR(255) NOT NULL' @(
 "'TARGETDIR',NULL,'SourceDir'","'LocalAppDataFolder','TARGETDIR','.'","'INSTALLDIR','LocalAppDataFolder','Elf|ChristmasDesktopPet'","'ProgramMenuFolder','TARGETDIR','.'")
 Add-MsiTable Feature 'Feature CHAR(38) NOT NULL,Feature_Parent CHAR(38),Title CHAR(64),Description CHAR(255),Display SHORT,Level SHORT NOT NULL,Directory_ CHAR(72),Attributes SHORT NOT NULL' @("'Main',NULL,'Christmas Elf',NULL,1,1,'INSTALLDIR',0")
@@ -48,7 +54,7 @@ Add-MsiTable FeatureComponents 'Feature_ CHAR(38) NOT NULL,Component_ CHAR(72) N
 Add-MsiTable File 'File CHAR(72) NOT NULL,Component_ CHAR(72) NOT NULL,FileName CHAR(255) NOT NULL,FileSize LONG NOT NULL,Version CHAR(72),Language CHAR(20),Attributes SHORT,Sequence SHORT NOT NULL' @("'ChristmasElf.exe','Elf','Elf.exe|ChristmasElf.exe',$($exe.Length),NULL,NULL,512,1")
 Add-MsiTable Media 'DiskId SHORT NOT NULL,LastSequence SHORT NOT NULL,DiskPrompt CHAR(64),Cabinet CHAR(255),VolumeLabel CHAR(32),Source CHAR(72)' @("1,1,NULL,'#elf.cab',NULL,NULL")
 Add-MsiTable Shortcut 'Shortcut CHAR(72) NOT NULL,Directory_ CHAR(72) NOT NULL,Name CHAR(128) NOT NULL,Component_ CHAR(72) NOT NULL,Target CHAR(72) NOT NULL,Arguments CHAR(255),Description CHAR(255),Hotkey SHORT,Icon_ CHAR(72),IconIndex SHORT,ShowCmd SHORT,WkDir CHAR(72)' @("'ElfShortcut','ProgramMenuFolder','Elf|Christmas Elf','Elf','Main',NULL,NULL,NULL,NULL,NULL,1,'INSTALLDIR'")
-$seq=@("CostInitialize","FileCost","CostFinalize","InstallValidate","InstallInitialize","ProcessComponents","UnpublishFeatures","RemoveShortcuts","RemoveFiles","InstallFiles","CreateShortcuts","RegisterUser","RegisterProduct","PublishFeatures","PublishProduct","InstallFinalize")
+$seq=@("FindRelatedProducts","CostInitialize","FileCost","CostFinalize","InstallValidate","InstallInitialize","RemoveExistingProducts","ProcessComponents","UnpublishFeatures","RemoveShortcuts","RemoveFiles","InstallFiles","CreateShortcuts","RegisterUser","RegisterProduct","PublishFeatures","PublishProduct","InstallFinalize")
 $i=0
 Add-MsiTable InstallExecuteSequence 'Action CHAR(72) NOT NULL,Condition CHAR(255),Sequence SHORT' ($seq | ForEach-Object { $i+=100; "'$_',NULL,$i" })
 $view=$db.OpenView('INSERT INTO '+[char]96+'_Streams'+[char]96+' ('+[char]96+'Name'+[char]96+','+[char]96+'Data'+[char]96+') VALUES (?,?)')

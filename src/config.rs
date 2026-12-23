@@ -14,8 +14,6 @@ pub struct Config {
     pub tree: bool,
     pub sleigh: bool,
     pub wishes: i32,
-    pub ledges: Vec<[i32;3]>,
-    pub screen: [i32;4],
     pub sound: bool,
     pub pass: bool,
     pub auto_hide: bool,
@@ -35,7 +33,12 @@ impl Default for Config {
             count: 0,
             visible: true,
             snow: true,
-            accumulation: 1, minutes:60, play:true, tree:true, sleigh:true, wishes:1, ledges:vec![], screen:[0;4],
+            accumulation: 1,
+            minutes: 60,
+            play: true,
+            tree: true,
+            sleigh: true,
+            wishes: 1,
             sound: true,
             pass: false,
             auto_hide: true,
@@ -55,16 +58,31 @@ fn path() -> PathBuf {
 }
 impl Config {
     pub fn parse(s: &str) -> Self {
-        let mut c: Self = toml::from_str(s).unwrap_or_default();
+        let mut c: Self = toml::from_str(s).unwrap_or_else(|_| {
+            let Ok(mut table) = toml::from_str::<toml::Table>(s) else {
+                return Self::default();
+            };
+            // A damaged entry must not erase unrelated personal preferences.
+            table.retain(|key, value| {
+                let mut one = toml::Table::new();
+                one.insert(key.to_owned(), value.clone());
+                toml::Value::Table(one).try_into::<Self>().is_ok()
+            });
+            toml::Value::Table(table).try_into().unwrap_or_default()
+        });
         if c.version != 1 {
             return Self::default();
         }
         c.scale = c.scale.clamp(50, 200);
-        if !(0..=3).contains(&c.accumulation){c.accumulation=1}
-        if ![15,30,60,120].contains(&c.minutes){c.minutes=60}
-        if !(0..=2).contains(&c.wishes){c.wishes=1}
-        c.ledges.retain(|&[a,b,y]|a>=0&&b<=1000&&b>a&& (0..=1000).contains(&y));
-        c.ledges.truncate(8);
+        if !(0..=1).contains(&c.accumulation) {
+            c.accumulation = 1
+        }
+        if ![15, 30, 60, 120].contains(&c.minutes) {
+            c.minutes = 60
+        }
+        if !(0..=2).contains(&c.wishes) {
+            c.wishes = 1
+        }
         c.speed = c.speed.clamp(50, 200);
         c.density = c.density.clamp(4, 40);
         c.opacity = c.opacity.clamp(20, 100);
@@ -87,6 +105,22 @@ impl Config {
 }
 #[test]
 fn recovery() {
+    assert_eq!(Config::parse("accumulation=2").accumulation, 1);
+    assert_eq!(Config::parse("accumulation=3").accumulation, 1);
+    let migrated=Config::parse("version=1\nkeys='ABC'\npos=[-200,60]\nscale=125\nvolume=12\naccumulation='bad'\nminutes=7\nwishes=17\nplay=false");
+    assert_eq!(
+        (migrated.keys, migrated.pos, migrated.scale, migrated.volume),
+        ("ABC".into(), Some([-200, 60]), 125, 12)
+    );
+    assert_eq!(
+        (
+            migrated.accumulation,
+            migrated.minutes,
+            migrated.wishes,
+            migrated.play
+        ),
+        (1, 60, 1, false)
+    );
     assert_eq!(Config::parse("!"), Config::default());
     assert_eq!(Config::parse("scale=-123").scale, 50);
     let c = Config {
